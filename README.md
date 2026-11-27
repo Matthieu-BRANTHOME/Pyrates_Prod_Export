@@ -41,7 +41,9 @@ through it:
 - `MYSQL_HOST` / `MYSQL_PORT`: MySQL as seen from the server, usually
   `localhost` and `3306`.
 - `MYSQL_DATABASE`, `MYSQL_USER`, `MYSQL_PASSWORD`: use a read-only MySQL
-  user, distinct from the game's, with only `SELECT` on the two views.
+  user, distinct from the game's, with only the `SELECT` and `SHOW VIEW`
+  privileges (`SHOW VIEW` is needed by `inspect` to print the query plan).
+  Where the hosting allows per-view grants, restrict them to the two views.
 
 With `SSH_HOST` empty, the export connects directly to
 `MYSQL_HOST:MYSQL_PORT`, for example to a tunnel opened by hand:
