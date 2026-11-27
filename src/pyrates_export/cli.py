@@ -5,10 +5,11 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
-from datetime import date
+from datetime import datetime
 from pathlib import Path
 
 from pyrates_export import config
+from pyrates_export.profiles import PROFILES, Profile, get_profile
 
 
 def _setup_logging(verbose: bool) -> None:
@@ -25,19 +26,30 @@ def _setup_logging(verbose: bool) -> None:
     )
 
 
-def _resolve_range(args) -> tuple[date, date]:
-    start = args.start or config.env_date("EXPORT_START")
-    end = args.end or config.env_date("EXPORT_END")
-    if start is None or end is None:
+def _resolve_range(profile: Profile, args) -> tuple[datetime, datetime]:
+    """Start (inclusive) and end (exclusive) in the time of the profile's date column."""
+    from pyrates_export.export import now_in_column_time, start_of_today
+
+    prefix = profile.env_prefix
+    start_text = args.start or config.profile_setting(profile, "START")
+    if not start_text:
+        raise SystemExit(f"No start date: pass --start or set {prefix}_START in .env.")
+    start = config.parse_when(start_text)
+    end_text = args.end or config.profile_setting(profile, "END")
+    # No end: up to the end of yesterday, so that no day is exported half-written.
+    end = config.parse_when(end_text, end=True) if end_text else start_of_today(profile)
+    if end <= start and not end_text:
         raise SystemExit(
-            "No date range: pass --start/--end or set EXPORT_START/EXPORT_END in .env."
+            f"Nothing to export yet: the range starts at {start} and, without {prefix}_END,"
+            " only complete days are exported (up to the end of yesterday)."
         )
-    if end < start:
-        raise SystemExit(f"End date {end} is before start date {start}.")
-    if end >= date.today():
-        # Today's traces are still being written: a file exported now would be
-        # incomplete yet look finished to later runs.
-        raise SystemExit(f"End date {end} must be in the past (before {date.today()}).")
+    if end <= start:
+        raise SystemExit(f"The end ({end_text}) is not after the start ({start}).")
+    now = now_in_column_time(profile)
+    if end > now:
+        # Traces of the current period are still being written: a file
+        # exported now would be incomplete yet look finished to later runs.
+        raise SystemExit(f"The end {end} is in the future ({profile.date_column} is now {now:%Y-%m-%d %H:%M}).")
     return start, end
 
 
@@ -46,17 +58,29 @@ def _cmd_export(args) -> None:
     from pyrates_export.export import merge_segments, run_export
 
     _setup_logging(args.verbose)
-    start, end = _resolve_range(args)
-    cfg = config.load_db_config()
-    out_dir = args.out_dir or config.env_path("EXPORT_DIR", config.DEFAULT_EXPORT_DIR)
-    run_export(
-        connect_fn=lambda: db.connect(cfg, streaming=True),
-        start=start,
-        end_inclusive=end,
-        out_dir=out_dir,
-        chunk_size=args.chunk_size or config.env_int("CHUNK_SIZE", config.DEFAULT_CHUNK_SIZE),
-        force=args.force,
-    )
+    profile = get_profile(args.profile)
+    view = config.view_name(profile)
+    start, end = _resolve_range(profile, args)
+    out_dir = args.out_dir or config.profile_out_dir(profile)
+    period = args.period or config.profile_period(profile)
+    with db.connector(config.load_db_config(), streaming=True) as connect_fn:
+        run_export(
+            connect_fn=connect_fn,
+            profile=profile,
+            view=view,
+            start=start,
+            end=end,
+            out_dir=out_dir,
+            period=period,
+            slice_size=args.slice_size or config.env_int("SLICE_SIZE", config.DEFAULT_SLICE_SIZE),
+            chunk_size=config.env_int("CHUNK_SIZE", config.DEFAULT_CHUNK_SIZE),
+            pause=(
+                args.pause
+                if args.pause is not None
+                else config.env_float("SLICE_PAUSE", config.DEFAULT_SLICE_PAUSE)
+            ),
+            force=args.force,
+        )
     if args.merge:
         merge_segments(out_dir)
 
@@ -65,27 +89,30 @@ def _cmd_merge(args) -> None:
     from pyrates_export.export import merge_segments
 
     _setup_logging(verbose=False)
-    traces_dir = args.traces_dir or config.env_path("EXPORT_DIR", config.DEFAULT_EXPORT_DIR)
-    merge_segments(traces_dir, args.out)
+    profile = get_profile(args.profile)
+    merge_segments(args.traces_dir or config.profile_out_dir(profile), args.out)
 
 
 def _cmd_inspect(args) -> None:
     from pyrates_export import db
     from pyrates_export.inspect_db import inspect
 
-    cfg = config.load_db_config()
-    sample_day = args.day or config.env_date("EXPORT_START") or date.today()
-    conn = db.connect(cfg)
-    try:
-        inspect(conn, sample_day)
-    finally:
-        conn.close()
+    logging.basicConfig(level=logging.WARNING)
+    profile = get_profile(args.profile)
+    view = config.view_name(profile)
+    start, end = _resolve_range(profile, args)
+    with db.connector(config.load_db_config()) as connect_fn:
+        conn = connect_fn()
+        try:
+            inspect(conn, profile, view, start, end)
+        finally:
+            conn.close()
 
 
 def _cmd_combinations(args) -> None:
     from pyrates_export.analysis import format_table, level_event_combinations
 
-    traces_dir = args.traces_dir or config.env_path("EXPORT_DIR", config.DEFAULT_EXPORT_DIR)
+    traces_dir = args.traces_dir or config.profile_out_dir(PROFILES["v4_5"])
     out_csv = args.out or config.DEFAULT_ANALYSIS_DIR / "level_event_combinations.csv"
     headers, rows = level_event_combinations(traces_dir, out_csv)
     print(format_table(headers, rows))
@@ -95,34 +122,42 @@ def _cmd_combinations(args) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pyrates-export",
-        description="Export Pyrates interaction traces from MySQL to monthly Parquet files.",
+        description="Export Pyrates interaction traces (V4.5 or V6) from MySQL to Parquet files.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    profile_help = "which traces: v4_5 or v6 (they are never mixed)"
 
-    p_export = sub.add_parser("export", help="export traces month by month (resumable)")
-    p_export.add_argument("--start", type=date.fromisoformat, help="first day, YYYY-MM-DD (inclusive)")
-    p_export.add_argument("--end", type=date.fromisoformat, help="last day, YYYY-MM-DD (inclusive)")
-    p_export.add_argument("--out-dir", type=Path, help="output directory (default data/traces)")
-    p_export.add_argument("--chunk-size", type=int, help="rows fetched per chunk (default 50000)")
-    p_export.add_argument("--force", action="store_true", help="re-export months already done")
+    def add_range(p):
+        p.add_argument("profile", help=profile_help)
+        p.add_argument("--start", help="first moment, 'YYYY-MM-DD' or 'YYYY-MM-DD HH:MM:SS' (inclusive)")
+        p.add_argument("--end", help="last moment, same formats (inclusive; a date means the whole day)")
+
+    p_export = sub.add_parser("export", help="export traces period by period (resumable)")
+    add_range(p_export)
+    p_export.add_argument("--period", choices=config.PERIODS, help="one file per day, week or month")
+    p_export.add_argument("--out-dir", type=Path, help="output directory")
+    p_export.add_argument("--slice-size", type=int, help="ids read per query (default 100000)")
     p_export.add_argument(
-        "--merge", action="store_true", help="also write a single merged file at the end"
+        "--pause", type=float, help="seconds of pause between two slices (default 1, 0 for none)"
     )
-    p_export.add_argument("-v", "--verbose", action="store_true", help="log progress per chunk")
+    p_export.add_argument("--force", action="store_true", help="re-export files already done")
+    p_export.add_argument("--merge", action="store_true", help="also write a single merged file at the end")
+    p_export.add_argument("-v", "--verbose", action="store_true", help="log progress per slice")
     p_export.set_defaults(func=_cmd_export)
 
-    p_merge = sub.add_parser("merge", help="merge the monthly files into a single Parquet file")
-    p_merge.add_argument("--traces-dir", type=Path, help="directory of monthly files")
-    p_merge.add_argument("--out", type=Path, help="output file (default data/traces_<start>_<end>.parquet)")
+    p_merge = sub.add_parser("merge", help="merge the files of one export into a single Parquet file")
+    p_merge.add_argument("profile", help=profile_help)
+    p_merge.add_argument("--traces-dir", type=Path, help="directory of the exported files")
+    p_merge.add_argument("--out", type=Path, help="output file")
     p_merge.set_defaults(func=_cmd_merge)
 
-    p_inspect = sub.add_parser("inspect", help="check the connection, column types and query plan")
-    p_inspect.add_argument("--day", type=date.fromisoformat, help="day used for the query plan")
+    p_inspect = sub.add_parser("inspect", help="check access, columns, id bounds and query plan")
+    add_range(p_inspect)
     p_inspect.set_defaults(func=_cmd_inspect)
 
     p_comb = sub.add_parser(
         "combinations",
-        help="list distinct (level_id, action_name, object_name) from the exported files",
+        help="list distinct (level_id, action_name, object_name) from exported V4.5 files",
     )
     p_comb.add_argument("--traces-dir", type=Path, help="directory of exported files")
     p_comb.add_argument("--out", type=Path, help="CSV output path")
@@ -142,14 +177,16 @@ def main(argv: list[str] | None = None) -> None:
         code = exc.args[0] if exc.args else None
         if code == 2003:
             hint = (
-                "The server did not answer on the MySQL port. Check MYSQL_HOST and"
-                " MYSQL_PORT, and that your public IP is whitelisted for remote MySQL."
+                "The server did not answer on the MySQL port. With SSH_HOST set, check"
+                " MYSQL_HOST/MYSQL_PORT as seen from the server (usually localhost:3306)."
             )
         elif code == 1045:
             hint = (
                 "The server refused the credentials. Check MYSQL_USER and"
                 " MYSQL_PASSWORD (quote the password in .env if it contains # or spaces)."
             )
+        elif code == 1142:
+            hint = "The MySQL user lacks SELECT on this view."
         else:
             hint = "Check the settings in .env."
         raise SystemExit(f"Database error: {exc}\n{hint}") from None

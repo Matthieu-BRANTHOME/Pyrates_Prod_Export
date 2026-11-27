@@ -1,12 +1,22 @@
 # Pyrates production trace export
 
 Exports Pyrates interaction traces from the production MySQL database to
-monthly Parquet files, for later analysis in Python.
+Parquet files, for later analysis in Python.
 
-- Source: a view that joins the traces with their action, object and reason
-  names. Server, database and view names are settings, not part of the code.
-- Output: one Parquet file per calendar month, `data/traces/traces_YYYY-MM.parquet`.
-- Rows whose `game_id` is NULL or empty are excluded.
+The traces of the two versions of the game are exported separately and must
+never be mixed:
+
+| | Export V4.5 | Export V6 |
+|---|---|---|
+| View (setting) | `V4_5_VIEW` | `V6_VIEW` |
+| Rows | `id` up to 33,055,807 (last V4.5 trace) | `server_date` is set |
+| Date column | `date`: clock of the student's computer, the only one available | `server_date`: server clock, UTC |
+| Default range | 2024-11-18 00:00:00 to 2026-11-18 23:59:59 | from 2026-11-26 23:00:00 (27 Nov 2026, 00:00 in Paris), no end |
+| One file per | month | day, in Paris time |
+| Output | `data/traces_v4_5/` | `data/traces_v6/` |
+| Documentation | doc_traces_V4.5 | doc_traces_V6 |
+
+Rows whose `game_id` is NULL or empty are excluded from both exports.
 
 ## Setup
 
@@ -17,100 +27,161 @@ pip install -e ".[dev]"
 cp .env.example .env
 ```
 
-Then edit `.env` and fill in the server (`MYSQL_HOST`), the database
-(`MYSQL_DATABASE`), the credentials (`MYSQL_USER`, `MYSQL_PASSWORD`) and the
-view name (`MYSQL_TRACES_VIEW`, case-sensitive). The `.env` file is
-git-ignored; none of these values must be written anywhere else.
+Then edit `.env`. The `.env` file is git-ignored; none of its values must be
+written anywhere else.
 
-Remote access to the database requires your public IP address to be
-whitelisted on the hosting side. A connection error such as
-`Access denied` or a timeout usually means the IP is not whitelisted.
+### Access to the database
+
+MySQL is not reached from the Internet. The export opens an SSH tunnel to
+the server with your own SSH configuration and key, and connects to MySQL
+through it:
+
+- `SSH_HOST`: SSH host or alias from `~/.ssh/config`. `ssh <SSH_HOST>` must
+  work without a password prompt (key or agent).
+- `MYSQL_HOST` / `MYSQL_PORT`: MySQL as seen from the server, usually
+  `localhost` and `3306`.
+- `MYSQL_DATABASE`, `MYSQL_USER`, `MYSQL_PASSWORD`: use a read-only MySQL
+  user, distinct from the game's, with only `SELECT` on the two views.
+
+With `SSH_HOST` empty, the export connects directly to
+`MYSQL_HOST:MYSQL_PORT`, for example to a tunnel opened by hand:
+
+```bash
+ssh -N -L 3307:localhost:3306 <ssh-host>
+```
+
+then `MYSQL_HOST=127.0.0.1` and `MYSQL_PORT=3307`.
+
+### Export settings
+
+For each export, `<PREFIX>_VIEW` (view name, case-sensitive),
+`<PREFIX>_START`, `<PREFIX>_END`, `<PREFIX>_OUT_DIR` and `<PREFIX>_PERIOD`
+(`day`, `week` or `month`), with `<PREFIX>` = `V4_5` or `V6`.
+
+Dates are written `YYYY-MM-DD` or `YYYY-MM-DD HH:MM:SS`, in the time of the
+export's date column: the student's computer for V4.5, UTC for V6. Both ends
+are inclusive: a date alone covers the whole day, a time covers the whole
+second. An empty end means up to the end of yesterday (Paris time for V6),
+so that no day is exported while it is still being written.
 
 ## Usage
 
-### 1. Check the connection
+Every command takes the export as first argument: `v4_5` or `v6`.
+
+### 1. Check the access
 
 ```bash
-pyrates-export inspect
+pyrates-export inspect v6
 ```
 
-Prints the server version, the column types of the view, the view definition
-and the query plan of a one-day export query. Nothing is exported.
+Prints the server version, the columns of the view, the id bounds of the
+configured period and the query plan of one slice. Nothing is exported and
+every query reads only a few rows.
 
 ### 2. Export the traces
 
 ```bash
-pyrates-export export
+pyrates-export export v4_5
+pyrates-export export v6
 ```
 
-The date range comes from `EXPORT_START` / `EXPORT_END` in `.env` (both
-inclusive) and can be overridden. Both dates must be in the past: the current
-day is refused because its traces are still being written.
+The range comes from `.env` and can be overridden:
 
 ```bash
-pyrates-export export --start 2025-01-01 --end 2025-03-31
+pyrates-export export v6 --start "2026-12-01" --end "2026-12-05"
+pyrates-export export v6 --period week
 ```
 
-To try the pipeline on a small amount of data first, export a single day into
-a separate directory:
+To try the pipeline on a small amount of data, export a single day into a
+separate directory:
 
 ```bash
-pyrates-export export --start 2025-01-15 --end 2025-01-15 --out-dir data/smoke
+pyrates-export export v6 --start "2026-12-01" --end "2026-12-01" --out-dir data/smoke_v6
 ```
 
 How it works:
 
-- The range is split by calendar month and each month is one query, read
-  through an unbuffered (streamed) cursor in chunks of `CHUNK_SIZE` rows, so
-  memory use stays flat whatever the size of the month.
-- Each month is written to a `.tmp` file that is renamed only when the month
-  is complete. An interrupted run never leaves a partial file behind.
-- The export is resumable: a month whose file already covers the requested
-  dates is skipped. A file that covers only part of the month (for example
-  the last month of an earlier run) is exported again when the range is
-  extended. Use `--force` to re-export everything.
-- A lost connection is retried up to three times per month.
-- Row counts per month are logged to the console and to `logs/export.log`.
+- The trace table has no index on its dates: a query on a date reads the
+  whole table (more than 36 million rows) and weighs on the shared server.
+  The export therefore never filters on a date. It turns the dates of the
+  period into id bounds by binary search on `id` (the primary key, which
+  grows with time), each step reading about a hundred rows by primary key;
+  about 25 steps per bound.
+- Each file is then read by id slices of `SLICE_SIZE` ids (100,000 by
+  default): `WHERE id >= a AND id < b` plus the fixed filter of the export.
+  Rows are streamed and written in chunks, so memory use stays flat.
+- Each query is light (a primary-key range read, no sort), but the server
+  is shared with the game in production. The export pauses `SLICE_PAUSE`
+  seconds (1 by default) between two slices so that the load comes in short
+  bursts instead of a continuous read. `--pause 0` disables it.
+- Each file is written to a `.tmp` file that is renamed only when it is
+  complete. An interrupted run never leaves a partial file behind.
+- The export is resumable: a file that already covers its period is skipped.
+  A file that covers only part of its period (for example the last month of
+  an earlier run) is exported again when the range is extended. Use `--force`
+  to re-export everything.
+- A lost connection is retried up to three times per file; the SSH tunnel is
+  reopened if it dropped.
+- Row counts per file are logged to the console and to `logs/export.log`.
 
-Notes on the files:
-
-- Column types follow the MySQL types. `TIME` columns, if any, are stored as
-  seconds (float), because Parquet has no duration type.
-- Text columns are stored as-is. In particular `code` keeps its newlines,
-  tabs and trailing whitespace exactly.
-- Rows are sorted by `id` inside each monthly file. Sort by `date` when the
-  chronological order matters.
-- Each file records the date range it covers in its Parquet metadata
-  (`range_start` inclusive, `range_end` exclusive).
+Orders of magnitude, measured through the tunnel without pause: a V4.5 month
+(1.3 million traces, 13 slices) takes about 15 s and 35 MB; a V6 day of
+classes (0.5 to 0.9 million traces, about 8 slices) about 10 s and 35 MB.
+The default pause adds one second per slice: about 30 s for a V4.5 month,
+11 minutes for the two years of V4.5 traces.
 
 ### 3. Get a single file
 
 ```bash
-pyrates-export merge
+pyrates-export merge v6
 ```
 
-Concatenates the monthly files, in chronological order, into one Parquet file
-named after the covered range, for example
-`data/traces_2024-11-18_2026-11-18.parquet`. The copy is streamed, so memory
-use stays flat. The monthly files are kept: they are what makes the export
-resumable, and they can be deleted by hand once the single file exists.
+Concatenates the files of one export, in chronological order, into one
+Parquet file named after the covered periods, for example
+`data/traces_v6_2026-11-27_2026-12-18.parquet`. The copy is streamed, so
+memory use stays flat. The per-period files are kept: they are what makes
+the export resumable. Merging refuses a directory that mixes V4.5 and V6
+files.
 
-`pyrates-export export --merge` runs the export and the merge in one go.
+`pyrates-export export v6 --merge` runs the export and the merge in one go.
 
-### 4. List the level event combinations
+### 4. List the level event combinations (V4.5)
 
 ```bash
 pyrates-export combinations
 ```
 
-Reads the exported files (not the database) and lists every distinct
+Reads the exported V4.5 files (not the database) and lists every distinct
 `(level_id, action_name, object_name)` combination with its number of rows,
 number of distinct games and first/last date seen. The table is printed and
 written to `data/analysis/level_event_combinations.csv`.
 
-This is the basis for choosing the event that reliably marks the completion
-of a level. Selecting the games that passed level 1 is a separate step that
-is not implemented yet.
+## What is in the files
+
+- All columns of the view are exported, including any column added to the
+  view later. The columns each export cannot do without are checked: a view
+  that lacks one is refused.
+- Rows are sorted by `id` inside each file. Sort by the date column when the
+  chronological order matters.
+- Files are defined by id ranges, which follow one another without gap or
+  overlap. Since dates are not strictly ordered by id, a few rows of a file
+  carry a date of the neighbouring period: about 70 out of 800,000 for a V6
+  day (late sends), and about 0.07% of a V4.5 month (students' clocks set
+  to another date). Filter on the date column after reading if a strict
+  calendar cut matters; no row is lost or duplicated between two files.
+- `server_date` (V6) is stored as a UTC timestamp. `date` is stored without
+  a time zone, as written by the student's computer.
+- `level_id` is an identifier, not the number shown to the player: use
+  `level_position` for the order of the game. In the current `level` table,
+  positions skip 3: the former levels 3 to 8 are at positions 4 to 9, in the
+  V4.5 traces as well.
+- Text columns are stored as-is. `code` keeps its newlines, tabs and
+  trailing whitespace exactly; characters outside latin1 were written by the
+  game as `\u{XXXX}` and are left that way. `level_config` and `context`
+  (V6) are JSON stored as text.
+- Each file records what it covers in its Parquet metadata: `profile`,
+  `period`, `label`, `date_column`, `range_start` (inclusive), `range_end`
+  (exclusive), `id_start` (inclusive) and `id_end` (exclusive).
 
 ## About the Parquet format
 
@@ -126,8 +197,8 @@ How it differs from CSV:
 - **Columnar**: data is stored column by column rather than row by row. A tool
   can read only `game_id` and `level_id` without loading the `code` column,
   which is much faster on tens of millions of rows.
-- **Compressed**: a Parquet file is typically 5 to 10 times smaller than the
-  equivalent CSV.
+- **Compressed** (Snappy): a Parquet file is typically 5 to 10 times smaller
+  than the equivalent CSV.
 - **No text ambiguity**: there is no separator or quoting to escape, so the
   newlines in the `code` column are preserved exactly.
 
@@ -138,8 +209,8 @@ directly in Excel. To get a CSV for another tool, convert it with pandas
 ```python
 import pandas as pd
 
-traces = pd.read_parquet("data/traces/traces_2025-01.parquet")
-traces.to_csv("traces_2025-01.csv", index=False)
+traces = pd.read_parquet("data/traces_v6/traces_2026-12-01.parquet")
+traces.to_csv("traces_2026-12-01.csv", index=False)
 ```
 
 ## Reading the data
@@ -150,13 +221,13 @@ installed with this project).
 ```python
 import pandas as pd
 
-traces = pd.read_parquet("data/traces/traces_2025-01.parquet")
+traces = pd.read_parquet("data/traces_v4_5/traces_2025-01.parquet")
 ```
 
 ```python
 import duckdb
 
-duckdb.sql("SELECT COUNT(*) FROM 'data/traces/traces_*.parquet'")
+duckdb.sql("SELECT COUNT(*) FROM 'data/traces_v6/traces_*.parquet'")
 ```
 
 ## Tests

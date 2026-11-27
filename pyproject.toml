@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "pyrates-export"
 version = "0.1.0"
-description = "Export Pyrates interaction traces from the production MySQL database to monthly Parquet files"
+description = "Export Pyrates interaction traces from the production MySQL database to Parquet files, V4.5 and V6 traces apart"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -13,6 +13,8 @@ dependencies = [
     "pyarrow>=15",
     "python-dotenv>=1.0",
     "duckdb>=1.0",
+    # Time zone database for systems that lack one (Windows).
+    "tzdata>=2024.1",
 ]
 
 [project.optional-dependencies]
