@@ -11,12 +11,18 @@ never be mixed:
 | View (setting) | `V4_5_VIEW` | `V6_VIEW` |
 | Rows | `id` up to 33,055,807 (last V4.5 trace) | `server_date` is set |
 | Date column | `date`: clock of the student's computer, the only one available | `server_date`: server clock, UTC |
-| Default range | 2024-11-18 00:00:00 to 2026-11-18 23:59:59 | from 2026-11-26 23:00:00 (27 Nov 2026, 00:00 in Paris), no end |
+| Default range | 2024-11-18 00:00:00 to 2026-11-18 23:59:59 | from 2026-11-30 23:00:00 (1 Dec 2026, 00:00 in Paris: start of the stable data), no end |
 | One file per | month | day, in Paris time |
 | Output | `data/traces_v4_5/` | `data/traces_v6/` |
 | Documentation | doc_traces_V4.5 | doc_traces_V6 |
 
 Rows whose `game_id` is NULL or empty are excluded from both exports.
+
+The V6 export does not filter the games. For the analysis, keep the games whose first
+trace is at or after 2026-11-30 23:00 UTC and whose sessions all have a `version`
+v2026.11.54 or later in the `context` of their start (doc_traces_V6). A range starting
+on that date is not enough: it also holds the traces of games started before, and
+those of pages of an older version kept open.
 
 ## Setup
 
