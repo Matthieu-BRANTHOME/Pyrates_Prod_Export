@@ -18,11 +18,23 @@ never be mixed:
 
 Rows whose `game_id` is NULL or empty are excluded from both exports.
 
+### Stable V6 traces
+
+| | |
+|---|---|
+| Start | 2026-12-01 00:00 in Paris (`server_date` 2026-11-30 23:00:00 UTC) |
+| Game version | tag `v2026.11.54` (commit 759d25b) or later |
+| Later versions | `v2026.12.1`: some `error_message` texts clearer, types of error unchanged; `v2026.12.2`: About panel only, traces unchanged |
+
+From this start, the recording of the traces (actions, objects, reasons, columns,
+types of error) does not change; a version which changed it would get a new start
+here and in doc_traces_V6.
+
 The V6 export does not filter the games. For the analysis, keep the games whose first
-trace is at or after 2026-11-30 23:00 UTC and whose sessions all have a `version`
-v2026.11.54 or later in the `context` of their start (doc_traces_V6). A range starting
-on that date is not enough: it also holds the traces of games started before, and
-those of pages of an older version kept open.
+trace is at or after the start and whose sessions all have a `version` `v2026.11.54`
+or later in the `context` of their start (doc_traces_V6). A range starting on that
+date is not enough: it also holds the traces of games started before, and those of
+pages of an older version kept open.
 
 ## Setup
 
