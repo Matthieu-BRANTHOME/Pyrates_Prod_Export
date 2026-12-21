@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 from pyrates_export.profiles import Profile
 
 DEFAULT_ANALYSIS_DIR = Path("data/analysis")
+DEFAULT_SHARE_DIR = Path("data/share_v6")
 DEFAULT_SLICE_SIZE = 100_000
 DEFAULT_CHUNK_SIZE = 20_000
 DEFAULT_SLICE_PAUSE = 1.0
@@ -131,3 +132,36 @@ def env_int(name: str, default: int) -> int:
 def env_float(name: str, default: float) -> float:
     value = _get(name)
     return float(value) if value else default
+
+
+def pseudonym_key() -> bytes:
+    """Secret key of the pseudonymisation of the shared datasets (PSEUDONYM_KEY).
+
+    Without the key, nobody can go back from a code to the game. The same key
+    must be kept for every dataset, so that a game keeps its code.
+    """
+    value = _get("PSEUDONYM_KEY")
+    if not value:
+        raise SystemExit(
+            "Missing setting PSEUDONYM_KEY in .env. Generate one with:\n"
+            "  python -c \"import secrets; print(secrets.token_hex(32))\"\n"
+            "and keep it: the same key gives the same codes from one dataset to the next."
+        )
+    return value.encode("utf-8")
+
+
+def personal_data_files() -> tuple[Path, Path | None]:
+    """File of first names (NAMES_FILE) and file of exceptions (NAMES_EXCEPTIONS_FILE, optional)."""
+    names = _get("NAMES_FILE")
+    if not names:
+        raise SystemExit(
+            "Missing setting NAMES_FILE in .env: file of first names used to search the code for"
+            " personal data (for example the national file of first names of INSEE)."
+            " Or pass --keep-personal-data to skip the search."
+        )
+    if not Path(names).exists():
+        raise SystemExit(f"NAMES_FILE: no file {names}.")
+    exceptions = _get("NAMES_EXCEPTIONS_FILE")
+    if exceptions and not Path(exceptions).exists():
+        raise SystemExit(f"NAMES_EXCEPTIONS_FILE: no file {exceptions}.")
+    return Path(names), (Path(exceptions) if exceptions else None)

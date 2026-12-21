@@ -64,6 +64,7 @@ class SshTunnel:
             "-o", "ServerAliveInterval=30",
             "-o", "ServerAliveCountMax=3",
             "-L", f"127.0.0.1:{self.local_port}:{self.remote_host}:{self.remote_port}",
+            "--",   # SSH_HOST is never read as an option
             self.ssh_host,
         ]
         self._process = subprocess.Popen(

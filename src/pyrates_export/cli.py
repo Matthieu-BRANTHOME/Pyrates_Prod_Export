@@ -1,11 +1,11 @@
-"""Command-line interface: inspect, export, merge, combinations."""
+"""Command-line interface: inspect, export, merge, share, combinations."""
 
 from __future__ import annotations
 
 import argparse
 import logging
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from pyrates_export import config
@@ -59,8 +59,15 @@ def _cmd_export(args) -> None:
 
     _setup_logging(args.verbose)
     profile = get_profile(args.profile)
+    if args.share and profile.name != "v6":
+        raise SystemExit("--share only works with the V6 export: pyrates-export export v6 --share")
     view = config.view_name(profile)
     start, end = _resolve_range(profile, args)
+    if args.share:
+        # Settings of the dataset checked before the export, not after ten minutes of it
+        config.pseudonym_key()
+        if not args.keep_personal_data:
+            config.personal_data_files()
     out_dir = args.out_dir or config.profile_out_dir(profile)
     period = args.period or config.profile_period(profile)
     with db.connector(config.load_db_config(), streaming=True) as connect_fn:
@@ -83,6 +90,8 @@ def _cmd_export(args) -> None:
         )
     if args.merge:
         merge_segments(out_dir)
+    if args.share:
+        _build_share(args, start, end, out_dir)
 
 
 def _cmd_merge(args) -> None:
@@ -91,6 +100,51 @@ def _cmd_merge(args) -> None:
     _setup_logging(verbose=False)
     profile = get_profile(args.profile)
     merge_segments(args.traces_dir or config.profile_out_dir(profile), args.out)
+
+
+def _cmd_share(args) -> None:
+    from pyrates_export.profiles import V6
+
+    _setup_logging(verbose=False)
+    start, end = _resolve_range(V6, args)
+    _build_share(args, start, end, args.traces_dir or config.profile_out_dir(V6))
+
+
+def default_share_path(start: datetime, end: datetime) -> Path:
+    """File of the dataset, named after the first and last days of the range in Paris time."""
+    from zoneinfo import ZoneInfo
+
+    paris, utc = ZoneInfo("Europe/Paris"), ZoneInfo("UTC")
+    first = start.replace(tzinfo=utc).astimezone(paris)
+    last = (end - timedelta(microseconds=1)).replace(tzinfo=utc).astimezone(paris)
+    return config.DEFAULT_SHARE_DIR / f"traces_v6_share_{first:%Y-%m-%d}_{last:%Y-%m-%d}.parquet"
+
+
+def _build_share(args, start: datetime, end: datetime, traces_dir: Path) -> None:
+    from pyrates_export.profiles import V6
+    from pyrates_export.share import DEFAULT_MIN_VERSION, run_share
+
+    key = config.pseudonym_key()
+    names, exceptions, names_source = None, frozenset(), ""
+    if not args.keep_personal_data:
+        from pyrates_export.personal import load_exceptions, load_names
+
+        names_file, exceptions_file = config.personal_data_files()
+        names = load_names(names_file, args.min_name_count)
+        names_source = f"file {names_file.name}, first names given at least {args.min_name_count} times"
+        exceptions = load_exceptions(exceptions_file)
+    out = getattr(args, "share_out", None) or getattr(args, "out", None) or default_share_path(start, end)
+    run_share(
+        traces_dir=traces_dir,
+        start=start,
+        end=end,
+        key=key,
+        out_path=out,
+        min_version=args.min_version or config.profile_setting(V6, "MIN_VERSION") or DEFAULT_MIN_VERSION,
+        names=names,
+        exceptions=exceptions,
+        names_source=names_source,
+    )
 
 
 def _cmd_inspect(args) -> None:
@@ -142,6 +196,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_export.add_argument("--force", action="store_true", help="re-export files already done")
     p_export.add_argument("--merge", action="store_true", help="also write a single merged file at the end")
+    p_export.add_argument(
+        "--share", action="store_true",
+        help="then build the dataset for the research team from the exported files (as the share command)",
+    )
+    p_export.add_argument("--share-out", type=Path, help="with --share: dataset file")
+    p_export.add_argument("--min-version", help="with --share: as for the share command")
+    p_export.add_argument("--min-name-count", type=int, default=500, help="with --share: as for the share command")
+    p_export.add_argument(
+        "--keep-personal-data", action="store_true", help="with --share: as for the share command"
+    )
     p_export.add_argument("-v", "--verbose", action="store_true", help="log progress per slice")
     p_export.set_defaults(func=_cmd_export)
 
@@ -150,6 +214,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_merge.add_argument("--traces-dir", type=Path, help="directory of the exported files")
     p_merge.add_argument("--out", type=Path, help="output file")
     p_merge.set_defaults(func=_cmd_merge)
+
+    p_share = sub.add_parser(
+        "share",
+        help="dataset for the research team from the exported V6 files: new games of stable"
+        " versions only, game_id and class_id pseudonymised",
+    )
+    p_share.add_argument("--start", help="first moment, as for export (default V6_START)")
+    p_share.add_argument("--end", help="last moment, inclusive, as for export (default V6_END)")
+    p_share.add_argument(
+        "--min-version",
+        help="oldest game version accepted for every visit of a game"
+        " (default V6_MIN_VERSION of .env, else v2026.12.1, start of the stable traces)",
+    )
+    p_share.add_argument(
+        "--min-name-count", type=int, default=500,
+        help="with the INSEE file, keep the first names given at least this many times (default 500)",
+    )
+    p_share.add_argument(
+        "--keep-personal-data", action="store_true",
+        help="do not search the code for personal data (no game excluded for it)",
+    )
+    p_share.add_argument("--traces-dir", type=Path, help="directory of the exported V6 files")
+    p_share.add_argument("--out", type=Path, help="output file")
+    p_share.set_defaults(func=_cmd_share)
 
     p_inspect = sub.add_parser("inspect", help="check access, columns, id bounds and query plan")
     add_range(p_inspect)
